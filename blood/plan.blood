@@ -1,0 +1,199 @@
+namespace photoctl
+
+pub enum Plan {
+    Original
+    Hosted { argv: Vec<str>, json: bool }
+}
+
+enum Rule {
+    Refuse
+    Switch
+    Text
+    Real
+    Point
+    Choice { names: str }
+    Count { low: u64, high: u64 }
+}
+
+const HOSTED: str = "albums folders show recent search info resources favorites stats lookup duplicates selection"
+const MEDIA: str = "photo image video audio all"
+const SUBTYPES: str = "screenshot live hdr panorama depth slo-mo timelapse cinematic raw spatial"
+const MAX_ARGS: u64 = 128
+const MAX_ARG_BYTES: u64 = 49152
+
+pub fn listed(names: str, word: str) -> bool {
+    if word.is_empty() || word.contains(" ") { return false }
+    " $names ".contains(" $word ")
+}
+
+priv fn listing_rule(command: str, flag: str) -> Rule {
+    if listed("--hidden --in-cloud --local", flag) { return .Switch }
+    if flag == "--type" { return .Choice(MEDIA) }
+    if flag == "--subtype" { return .Choice(SUBTYPES) }
+    if flag == "--sort" { return .Choice("date modified added") }
+    if flag == "--limit" { return .Count { low: 1, high: 500 } }
+    if flag == "--offset" { return .Count { low: 0, high: 499 } }
+    if flag == "--cursor" { return .Text }
+    if command == "favorites" { return .Refuse }
+    if listed("--favorite --favorites --no-favorite --no-favorites", flag) { return .Switch }
+    if listed("--since --until --added-since --added-until", flag) { return .Text }
+    if flag == "--days" { return .Count { low: 1, high: 3650 } }
+    if command == "recent" { return .Refuse }
+    if flag == "--near" { return .Point }
+    if listed("--radius-km --radius", flag) { return .Real }
+    if listed("--album --album-id --keyword --text-in-image --label", flag) { return .Text }
+    .Refuse
+}
+
+priv fn rule_for(command: str, flag: str) -> Rule {
+    if flag == "--icloud" { return .Switch }
+    if listed("recent search favorites", command) { return listing_rule(command, flag) }
+    if command == "albums" {
+        if listed("--kind --type", flag) { return .Choice("user smart shared all") }
+        if flag == "--limit" { return .Count { low: 1, high: 10000 } }
+        if flag == "--offset" { return .Count { low: 0, high: 10000 } }
+    }
+    if command == "folders" {
+        if listed("--id --name", flag) { return .Text }
+        if flag == "--limit" { return .Count { low: 1, high: 10000 } }
+    }
+    if command == "duplicates" {
+        if flag == "--verify" { return .Switch }
+        if flag == "--type" { return .Choice(MEDIA) }
+        if listed("--since --until --album --album-id", flag) { return .Text }
+        if flag == "--days" { return .Count { low: 1, high: 3650 } }
+        if flag == "--limit" { return .Count { low: 1, high: 200 } }
+        if flag == "--offset" { return .Count { low: 0, high: 1000000 } }
+    }
+    .Refuse
+}
+
+priv fn only(text: str, allowed: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        let found = false
+        for j in 0..allowed.len() {
+            if allowed.byte(j) == byte { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn real(text: str) -> Option<f64> {
+    if text.len() > 20 || !only(text, "0123456789.") { return .None }
+    (try std.num.parse_f64(text)).ok()
+}
+
+priv fn accepts(rule: Rule, value: str) -> bool {
+    match rule {
+        .Refuse => false
+        .Switch => false
+        .Text => !value.is_empty() && !value.starts_with("-")
+        .Real => real(value) is .Some(_)
+        .Point => {
+            let at = try { value.find(",")? } catch { NotFound => return false }
+            let .Some(lat) = real(value[0..at]) else { return false }
+            let .Some(lon) = real(value[at + 1..value.len()]) else { return false }
+            lat <= 90.0 && lon <= 180.0
+        }
+        .Choice(names) => listed(names, value)
+        .Count { low, high } => {
+            if value.len() > 7 || !only(value, "0123456789") { return false }
+            let n = std.num.parse_u64(value) ?? (high + 1)
+            n >= low && n <= high
+        }
+    }
+}
+
+priv fn group_of(flag: str) -> str {
+    if listed("--favorite --favorites", flag) { return "favorite" }
+    if listed("--no-favorite --no-favorites", flag) { return "no-favorite" }
+    if listed("--in-cloud --local --album --album-id --id --name", flag) { return flag.clone() }
+    ""
+}
+
+priv fn clashes(seen: str) -> bool {
+    (listed(seen, "favorite") && listed(seen, "no-favorite"))
+        || (listed(seen, "--in-cloud") && listed(seen, "--local"))
+        || (listed(seen, "--album") && listed(seen, "--album-id"))
+        || (listed(seen, "--id") && listed(seen, "--name"))
+}
+
+priv fn takes(command: str, words: u64) -> bool {
+    if listed("show info resources", command) { return words == 1 }
+    if listed("search folders", command) { return words <= 1 }
+    if command == "lookup" { return words >= 1 && words <= 50 }
+    words == 0
+}
+
+pub fn plan(args: Vec<str>) -> Plan {
+    let at: u64 = 0
+    let json = false
+    while at < args.len() && listed("--json --no-color", args[at]) {
+        if args[at] == "--json" { json = true }
+        at += 1
+    }
+    if at >= args.len() || !listed(HOSTED, args[at]) { return .Original }
+    let command = args[at].clone()
+    let argv: Vec<str> = [command.clone()]
+    if json { argv.push("--json") }
+    let words: u64 = 0
+    let last_word: u64 = 0
+    let icloud = false
+    let seen = ""
+    at += 1
+    while at < args.len() {
+        let arg = args[at].clone()
+        at += 1
+        if arg == "--no-color" { continue }
+        if arg == "--json" {
+            if !json { argv.push(move arg) }
+            json = true
+            continue
+        }
+        if !arg.starts_with("-") {
+            if arg.is_empty() || (words > 0 && last_word + 1 != at) { return .Original }
+            words += 1
+            last_word = at
+            argv.push(move arg)
+            continue
+        }
+        let split = try { arg.find("=")? } catch { NotFound => arg.len() }
+        let flag = arg[0..split].clone()
+        let rule = rule_for(command, flag)
+        if rule is .Refuse { return .Original }
+        std.text.push(mut seen, " ")
+        std.text.push(mut seen, group_of(flag))
+        if rule is .Switch {
+            if split != arg.len() { return .Original }
+            if flag == "--icloud" {
+                if icloud { continue }
+                icloud = true
+            }
+            argv.push(move arg)
+            continue
+        }
+        if split != arg.len() {
+            if !accepts(rule, arg[split + 1..arg.len()]) { return .Original }
+            argv.push(move arg)
+            continue
+        }
+        if at >= args.len() || !accepts(rule, args[at]) { return .Original }
+        argv.push(move arg)
+        argv.push(args[at].clone())
+        at += 1
+    }
+    if !takes(command, words) || clashes(seen) || !fits(argv) { return .Original }
+    .Hosted { argv, json }
+}
+
+priv fn fits(argv: Vec<str>) -> bool {
+    let size: u64 = 0
+    for item in argv {
+        size += item.len()
+        if item.contains("\0") { return false }
+    }
+    argv.len() <= MAX_ARGS && size <= MAX_ARG_BYTES
+}

@@ -1,0 +1,136 @@
+namespace photoctl
+
+const PROTOCOL: u64 = 2
+const TIMEOUT_SECONDS: u64 = 180
+const SECOND: u64 = 1_000_000_000
+
+pub struct Answer {
+    code: u8
+    out: Vec<u8>
+    err: Vec<u8>
+}
+
+pub fn request(argv: Vec<str>, deadline: i64) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(512)
+    body.push_str("{\"protocolVersion\":")
+    body.push_u64(PROTOCOL)
+    body.push_str(",\"operation\":\"run\",\"argv\":[")
+    for i in 0..argv.len() {
+        if i > 0 { body.push_byte(',') }
+        std.json.push_str(mut body, argv[i])
+    }
+    body.push_str("],\"deadlineEpoch\":")
+    body.push_i64(deadline)
+    body.push_byte('}')
+    body
+}
+
+priv fn decoded(reply: std.json.Cursor, key: str) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
+    let .Some(field) = reply.get_field(key)? else { return [] }
+    if !(field.kind()? is .Str) { return [] }
+    std.enc.base64_decode_vec(field.as_str()?, .Standard)?
+}
+
+priv fn wants_drawing(reply: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if reply.get_field("previewBase64")? is .Some(image) && image.kind()? is .Str {
+        if image.as_str_raw()?.len() > 0 { return true }
+    }
+    if reply.get_field("previewError")? is .Some(reason) { return reason.kind()? is .Object }
+    false
+}
+
+pub fn answer(body: [u8], json: bool) -> Option<Answer> fails { std.json.Bad, std.Malformed } {
+    let reply = std.json.Cursor.new(body)
+    if reply.str_or("status", "error")? == "error" { return .None }
+    if reply.u64_or("protocolVersion", 0)? != PROTOCOL { return .None }
+    if !json && wants_drawing(reply)? { return .None }
+    let code = reply.u64_or("exitCode", 0)?
+    if code == 2 || code > 255 { return .None }
+    let relayed = reply.bool_or("stderrRelayed", false)?
+    let err: Vec<u8> = if relayed { [] } else { decoded(reply, "stderrBase64")? }
+    .Some(Answer { code: code.to_u8(), out: decoded(reply, "stdoutBase64")?, err })
+}
+
+priv fn setting(name: str) -> str needs { std.sys.Env } {
+    (std.sys.Env.var(name) ?? "").trim()
+}
+
+priv fn socket_path() -> str needs { std.sys.Env } {
+    let named = setting("PHOTOCTL_CAPABILITY_HOST_SOCKET")
+    if !named.is_empty() { return named }
+    let support = setting("PHOTOCTL_SUPPORT_DIR")
+    if !support.is_empty() { return std.path.join(support, "capability-host.sock") }
+    std.path.join(setting("HOME"), "Library/Application Support/PhotoCTL/capability-host.sock")
+}
+
+priv fn original_path() -> str needs { std.sys.Env } {
+    let named = setting("PHOTOCTL_ORIGINAL")
+    if !named.is_empty() { return named }
+    let bin = setting("PHOTOCTL_BIN_DIR")
+    if !bin.is_empty() { return std.path.join(bin, "photoctl") }
+    std.path.join(setting("HOME"), "bin/photoctl")
+}
+
+priv fn complain(code: str, message: str) needs { std.sys.Stdio } {
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\n  \"code\": ")
+    std.json.push_str(mut text, code)
+    text.push_str(",\n  \"message\": ")
+    std.json.push_str(mut text, message)
+    text.push_str(",\n  \"status\": \"error\"\n}")
+    std.sys.Stdio.eprintln(text.to_str() ?? code)
+}
+
+priv fn hand_over(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.ProcSys } {
+    let path = original_path()
+    let me = "${std.os.current_pid()}"
+    if setting("PHOTOCTL_BLOOD_HANDOFF") == me {
+        complain("original_missing", "$path is this program, not the original photoctl. Set PHOTOCTL_ORIGINAL.")
+        return 1
+    }
+    let argv: Vec<str> = [path.clone()]
+    for arg in args { argv.push(arg.clone()) }
+    try {
+        let env = std.sys.EnvMap.set(std.sys.Env.snapshot(), "PHOTOCTL_BLOOD_HANDOFF", me)?
+        std.sys.exec_replace(path, argv, env)?
+    } catch {
+        std.os.Errno { .. } | std.Malformed { .. } => complain("original_missing", "Could not start the original photoctl at $path.")
+    }
+    1
+}
+
+priv fn show(reply: Answer) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Stdio.write_out_or_broken_pipe(reply.out)? { return 1 }
+    if reply.err.len() > 0 { std.sys.Stdio.write_err_bytes(reply.err)? }
+    reply.code
+}
+
+pub fn main() -> u8
+    needs {
+        std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.ProcSys
+    }
+    fails { std.sys.IoError } {
+    let args = std.os.args()
+    match plan(args) {
+        .Original => hand_over(args)
+        .Hosted { argv, json } => {
+            let deadline = std.sys.Clock.wall().ns / SECOND.to_i64() + TIMEOUT_SECONDS.to_i64()
+            let reply = try {
+                let raw = exchange(socket_path(), request(argv, deadline).view_of(), TIMEOUT_SECONDS * SECOND)?
+                answer(raw.view_range(FRAME_HEADER, raw.len()), json)?
+            } catch {
+                TimedOut { .. } => {
+                    complain("capability_host_timeout", TIMEOUT_MESSAGE)
+                    return 1
+                }
+                Unreachable { .. } => .None
+                std.json.Bad { .. } => .None
+                std.Malformed { .. } => .None
+            }
+            let .Some(found) = reply else { return hand_over(args) }
+            show(found)?
+        }
+    }
+}
+
+const TIMEOUT_MESSAGE: str = "PhotoCTL Capability Host timed out. It is installed and likely busy or stalled; Photos authorization is unchanged. If a request is stuck, the host restarts itself about 15 seconds after that request's time limit. Retry then, or `photoctl permissions restart-host` if it stays stalled. If it keeps timing out, open Photos to check that your library loads. If the library is on an external drive, connect the drive first. Do not reinstall."

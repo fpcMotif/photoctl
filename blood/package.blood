@@ -1,0 +1,6 @@
+Package {
+    name: "photoctl"
+    version: "0.1.0"
+    entry: "photoctl.main"
+    ffi: Ffi { symbols: ["execve"] }
+}
